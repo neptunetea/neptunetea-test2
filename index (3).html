@@ -1,0 +1,307 @@
+<!DOCTYPE html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Gents Venster</title>
+<link rel="preconnect" href="https://geo.onroerenderfgoed.be">
+<link rel="preconnect" href="https://query.wikidata.org">
+<link rel="preconnect" href="https://data.stad.gent">
+<link rel="preconnect" href="https://overpass-api.de">
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<link rel="preconnect" href="https://fonts.gstatic.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;600&display=swap">
+<style>
+body{margin:0;background:#ddd6cb;color:#2a2521;font:14px/1.6 'IBM Plex Mono',ui-monospace,monospace}
+main{box-sizing:border-box;max-width:520px;min-height:100vh;margin:auto;padding:14px;background:#f7f3ec}
+[hidden]{display:none!important}
+header{display:flex;justify-content:space-between;border-bottom:1px solid;padding-bottom:8px;text-transform:uppercase;letter-spacing:.12em;font-size:12px}
+#kaart{height:48vh;border:1px solid;margin-top:10px}
+.leaflet-container{background:#f7f3ec;font:inherit}
+.leaflet-tile-pane{filter:grayscale(1) contrast(.85) brightness(1.08)}
+button{width:100%;margin-top:10px;padding:12px;font:inherit;text-transform:uppercase;letter-spacing:.1em;font-size:12px;background:none;color:inherit;border:1px solid}
+#status{font-size:12px;opacity:.7}
+ol{list-style:none;margin:0;padding:0;counter-reset:n}
+li{counter-increment:n;display:flex;gap:12px;padding:12px 0;border-top:1px solid #2a252133;cursor:pointer}
+li::before{content:counter(n);flex:none;width:22px;height:22px;line-height:22px;text-align:center;border:1px solid;border-radius:50%;font-size:12px}
+li span:last-child{margin-left:auto;opacity:.55;white-space:nowrap}
+h2{font-size:19px;line-height:1.35;margin:16px 0 4px}
+dl{display:grid;grid-template-columns:150px 1fr;margin:14px 0;border-bottom:1px solid #2a252133}
+dt,dd{margin:0;padding:8px 0;border-top:1px solid #2a252133}
+dt{text-transform:uppercase;letter-spacing:.08em;font-size:11px;opacity:.55}
+dd{overflow-wrap:anywhere}
+a{color:#a4492a}
+footer{margin-top:24px;font-size:11px;opacity:.55}
+</style>
+</head>
+<body>
+<main>
+<section id="overzicht">
+<header><span>Gebouwen rond jou</span><span id="nauw"></span></header>
+<button id="volg">Zoek rond mijn locatie</button>
+<div id="kaart"></div>
+<p style="margin:6px 0 0;font-size:11px;opacity:.6">fig. 1 — tik op het gebouw dat je ziet<span id="laadt"></span></p>
+<p id="status">Even geduld…</p>
+<ol id="lijst"></ol>
+<footer>Tik op de kaart of op de lijst.<br>Bronnen: Inventaris Onroerend Erfgoed, Stad Gent, Wikidata, OpenStreetMap. Kaart © OpenStreetMap.</footer>
+</section>
+<section id="detail" hidden>
+<button id="terug">← Terug naar de kaart</button>
+<div id="fiche"></div>
+</section>
+</main>
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/proj4@2.11.0/dist/proj4.js"></script>
+<script>
+const $=id=>document.getElementById(id), zeg=t=>$('status').textContent=t;
+const map=L.map('kaart',{preferCanvas:true}).setView([51.0543,3.7250],18);
+const tegels=L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:20,maxNativeZoom:19,attribution:'© OpenStreetMap'});
+L.control.scale({imperial:false}).addTo(map);
+map.attributionControl.addAttribution('© OpenStreetMap');
+const plan=L.layerGroup().addTo(map);
+const laag=L.layerGroup().addTo(map);
+let beurt=0,ik=null;
+async function haal(lat,lon){
+  const q=`SELECT ?item (SAMPLE(?c) AS ?coord) (SAMPLE(?i) AS ?id) (SAMPLE(?l) AS ?naam) (SAMPLE(?adr) AS ?adres) (MIN(YEAR(?d)) AS ?bouwjaar)
+(GROUP_CONCAT(DISTINCT ?al;separator=", ") AS ?architect) (GROUP_CONCAT(DISTINCT ?sl;separator=", ") AS ?stijl) WHERE {
+SERVICE wikibase:around { ?item wdt:P625 ?c. bd:serviceParam wikibase:center "Point(${lon} ${lat})"^^geo:wktLiteral; wikibase:radius "0.3". }
+?item wdt:P1764 ?i.
+OPTIONAL{?item rdfs:label ?l FILTER(LANG(?l)="nl")}
+OPTIONAL{?item wdt:P6375 ?adr}
+OPTIONAL{?item wdt:P571 ?d}
+OPTIONAL{?item wdt:P84 ?a. ?a rdfs:label ?al FILTER(LANG(?al)="nl")}
+OPTIONAL{?item wdt:P149 ?st. ?st rdfs:label ?sl FILTER(LANG(?sl)="nl")}
+} GROUP BY ?item`;
+  return lees(await json('https://query.wikidata.org/sparql?format=json&query='+encodeURIComponent(q)));
+}
+function lees(j){
+  return j.results.bindings.map(b=>{
+    const m=/Point\(([-\d.]+) ([-\d.]+)\)/i.exec(b.coord?.value||'');if(!m)return null;
+    const v=k=>b[k]?.value||'';
+    return{ll:[+m[2],+m[1]],naam:v('naam')||v('adres')||'Erfgoedpand',
+      rijen:[['adres',v('adres')],['bouwjaar',v('bouwjaar')],['architect',v('architect')],['stijl',v('stijl')]].filter(x=>x[1]),
+      bron:v('id')?'https://inventaris.onroerenderfgoed.be/erfgoedobjecten/'+encodeURIComponent(v('id')):''};
+  }).filter(Boolean);
+}
+const L72='+proj=lcc +lat_1=51.16666723333333 +lat_2=49.8333339 +lat_0=90 +lon_0=4.367486666666666 +x_0=150000.013 +y_0=5400088.438 +ellps=intl +towgs84=-106.8686,52.2978,-103.7239,0.3366,-0.457,1.8422,-1.2747 +units=m +no_defs';
+// rekent Lambert72 om naar [lat,lon]; coordinaten in graden blijven ongemoeid
+function middelpunt(g){
+  const c=(g?.coordinates||[]).flat(Infinity);if(c.length<2)return null;
+  let x=0,y=0;for(let i=0;i<c.length;i+=2){x+=c[i];y+=c[i+1]}
+  x/=c.length/2;y/=c.length/2;
+  if(Math.abs(x)>180)[x,y]=proj4(L72,'WGS84',[x,y]);
+  return[y,x];
+}
+const geheugen=new Map();
+async function json(url,opt){
+  if(geheugen.has(url))return geheugen.get(url);
+  const r=await fetch(url,{...opt,signal:AbortSignal.timeout(12000)});
+  if(!r.ok)throw new Error('HTTP '+r.status);
+  const j=await r.json();geheugen.set(url,j);return j;
+}
+async function haalOE(lat,lon){
+  const j=await json('https://geo.onroerenderfgoed.be/zoekdiensten/afbakeningen?categorie=erfgoedobjecten&buffer=150&geometrie='+encodeURIComponent(JSON.stringify({type:'Point',coordinates:[lon,lat]})),{headers:{Accept:'application/json'}});
+  return j.map(o=>{const ll=middelpunt(o.geometrie);return ll&&{ll,id:String(o.id),naam:o.naam||'Erfgoedpand',uri:o.uri,
+    rijen:[['type',o.type?.label||'']].filter(x=>x[1]),bron:'https://inventaris.onroerenderfgoed.be/erfgoedobjecten/'+encodeURIComponent(o.id)}}).filter(Boolean);
+}
+function voegSamen(oe,wd){
+  const uit=[...oe];
+  for(const w of wd){
+    const id=w.bron.split('/').pop(),m=uit.find(d=>d.id===id);
+    if(m)m.rijen=m.rijen.concat(w.rijen);else uit.push({...w,id});
+  }
+  return uit;
+}
+const veld=(p,re)=>{const k=Object.keys(p).find(k=>re.test(k)&&typeof p[k]!=='object'&&p[k]);return k?String(p[k]):''};
+async function haalGent(lat,lon){
+  const sets=['vastgesteld-bouwkundig-erfgoed-gent','locaties-historische-huizen-gent'],hier=L.latLng(lat,lon);
+  const res=await Promise.allSettled(sets.map(n=>json('https://data.stad.gent/api/explore/v2.1/catalog/datasets/'+n+'/exports/geojson')));
+  if(res.every(x=>x.status==='rejected'))throw res[0].reason;
+  return res.flatMap(x=>x.value?.features||[]).map(f=>{
+    const q=f.properties||{},ll=middelpunt(f.geometry);if(!ll||hier.distanceTo(ll)>150)return null;
+    const adres=veld(q,/adres|straat/i);
+    return{ll,naam:veld(q,/naam|name|titel|label/i)||adres||'Erfgoedpand',rijen:adres?[['adres',adres]]:[],bron:''};
+  }).filter(Boolean);
+}
+// voegt Stad Gent toe zonder dubbele panden
+function metGent(data,gent){
+  for(const g of gent){
+    const m=data.find(d=>L.latLng(d.ll).distanceTo(g.ll)<12);
+    if(m)m.rijen=m.rijen.concat(g.rijen.filter(x=>!m.rijen.some(y=>y[0]===x[0])));else data.push(g);
+  }
+  return data;
+}
+// grondoppervlak in m² van een omtrek (benadering voor kleine vlakken)
+function oppervlak(g){
+  if(!g||g.length<4)return 0;
+  const k=111320,c=Math.cos(g[0].lat*Math.PI/180);let som=0;
+  for(let i=0;i<g.length-1;i++){const a=g[i],b=g[i+1];
+    som+=(a.lon-g[0].lon)*k*c*(b.lat-g[0].lat)*k-(b.lon-g[0].lon)*k*c*(a.lat-g[0].lat)*k}
+  return Math.round(Math.abs(som)/2);
+}
+async function haalOSM(p){
+  const q=`[out:json][timeout:15];way(around:12,${p.lat},${p.lng})[building];out tags geom;`;
+  const j=await json('https://overpass-api.de/api/interpreter?data='+encodeURIComponent(q));
+  const midden=g=>[g.reduce((s,n)=>s+n.lat,0)/g.length,g.reduce((s,n)=>s+n.lon,0)/g.length];
+  const e=j.elements.filter(x=>x.geometry).sort((a,b)=>p.distanceTo(midden(a.geometry))-p.distanceTo(midden(b.geometry)))[0];
+  if(!e)return null;
+  return osmFiche(e);
+}
+function osmFiche(e){
+  const t=e.tags,adres=[t['addr:street'],t['addr:housenumber']].filter(Boolean).join(' '),m2=oppervlak(e.geometry);
+  const g=e.geometry,ll=[g.reduce((s,n)=>s+n.lat,0)/g.length,g.reduce((s,n)=>s+n.lon,0)/g.length];
+  return{ll,naam:t.name||adres||'Gebouw',rijen:[['adres',adres],['bouwjaar',t.start_date],['architect',t.architect],['stijl',t['building:architecture']],
+    ['grondoppervlak',m2?'ca. '+m2+' m²':''],['verdiepingen',t['building:levels']],['hoogte (m)',t.height],['soort',t.building!=='yes'?t.building:'']].filter(x=>x[1])};
+}
+function binnen(punt,g){
+  const[y,x]=punt;let in_=false;
+  for(let i=0,j=g.length-1;i<g.length;j=i++){const a=g[i],b=g[j];
+    if((a.lat>y)!==(b.lat>y)&&x<(b.lon-a.lon)*(y-a.lat)/(b.lat-a.lat)+a.lon)in_=!in_}
+  return in_;
+}
+// bouwplan: laadt bij wat in beeld komt; ver uitgezoomd tonen we de gewone kaart
+const MIN_ZOOM=17,panden=new Map(),labels=new Set(),geladen=[];
+let erfgoedNu=[],wacht=0;
+const stijlVan=pand=>({weight:pand?2:1,fillOpacity:pand?.22:0.02});
+function kleur(){for(const p of panden.values()){p.pand=erfgoedNu.find(d=>binnen(d.ll,p.e.geometry));p.laag.setStyle(stijlVan(p.pand))}}
+function tekenPlan(wegen){
+  for(const e of wegen){
+    const pts=e.geometry.map(n=>[n.lat,n.lon]);
+    if(e.tags.building){
+      if(panden.has(e.id))continue;
+      const p={e,pand:erfgoedNu.find(d=>binnen(d.ll,e.geometry))};
+      p.laag=L.polygon(pts,{color:'#2a2521',fillColor:'#a4492a',...stijlVan(p.pand)}).addTo(plan).on('click',ev=>{
+        L.DomEvent.stopPropagation(ev);fiche(p.pand||osmFiche(e));
+      });
+      panden.set(e.id,p);
+    }else if(e.geometry.length>1){
+      const i=Math.floor((e.geometry.length-1)/2),a=e.geometry[i],b=e.geometry[i+1];
+      // een naam per straat per blok van ongeveer 200 m
+      const sleutel=e.tags.name+'|'+Math.round(a.lat/.002)+'|'+Math.round(a.lon/.003);
+      if(labels.has(sleutel))continue;
+      labels.add(sleutel);
+      let hoek=-Math.atan2(b.lat-a.lat,(b.lon-a.lon)*Math.cos(a.lat*Math.PI/180))*180/Math.PI;
+      if(hoek>90)hoek-=180;if(hoek<-90)hoek+=180;
+      const el=document.createElement('div');el.textContent=e.tags.name;
+      el.style.cssText='position:absolute;transform:translate(-50%,-50%) rotate('+hoek+'deg);white-space:nowrap;text-transform:uppercase;letter-spacing:.14em;font-size:10px';
+      L.marker([(a.lat+b.lat)/2,(a.lon+b.lon)/2],{interactive:false,icon:L.divIcon({className:'',html:el,iconSize:[0,0]})}).addTo(plan);
+    }
+  }
+}
+async function laadBeeld(){
+  if(map.getZoom()<MIN_ZOOM){plan.remove();tegels.addTo(map);return}
+  tegels.remove();plan.addTo(map);
+  const beeld=map.getBounds();
+  if(geladen.some(g=>g.contains(beeld)))return;
+  const vak=beeld.pad(0.3);
+  const q=`[out:json][timeout:20][bbox:${vak.getSouth()},${vak.getWest()},${vak.getNorth()},${vak.getEast()}];(way[building];way[highway][name];);out tags geom;`;
+  $('laadt').textContent=' · gebouwen laden…';
+  geladen.push(vak);
+  try{
+    const j=await json('https://overpass-api.de/api/interpreter?data='+encodeURIComponent(q));
+    tekenPlan(j.elements.filter(e=>e.geometry));$('laadt').textContent='';
+  }catch(e){
+    geladen.splice(geladen.indexOf(vak),1);
+    $('laadt').textContent=' · gebouwen niet geladen, verschuif om opnieuw te proberen';
+    if(map.getZoom()>=MIN_ZOOM)tegels.addTo(map);
+  }
+}
+map.on('moveend',()=>{clearTimeout(wacht);wacht=setTimeout(laadBeeld,600)});
+async function toon(plek,open){
+  const hier=L.latLng(plek),nr=++beurt,keuze=gekozen;
+  laag.clearLayers();erfgoedNu=[];kleur();$('lijst').replaceChildren();$('fiche').replaceChildren();
+  L.circle(hier,{radius:20,dashArray:'4',color:'#000',weight:1,interactive:false}).addTo(laag);
+  L.circleMarker(hier,{radius:4,color:'#2a2521',fillOpacity:1,interactive:false}).addTo(laag);
+  zeg('Bronnen laden…');
+  const uit={},markers=L.layerGroup().addTo(laag),mis=[];
+  let data=[],dicht=[],bezig=4;
+  const teken=naam=>{
+    data=metGent(voegSamen((uit.oe||[]).map(d=>({...d,rijen:[...d.rijen]})),uit.wd||[]),uit.sg||[]);
+    dicht=data.map(d=>({...d,m:hier.distanceTo(d.ll)})).sort((a,b)=>a.m-b.m).slice(0,10);
+    erfgoedNu=data;kleur();
+    markers.clearLayers();$('lijst').replaceChildren();
+    dicht.forEach((d,i)=>{
+      L.marker(d.ll,{icon:L.divIcon({className:'',html:'<div style="width:24px;height:24px;border:1px solid #000;border-radius:50%;background:#fff;text-align:center;line-height:24px">'+(i+1)+'</div>',iconSize:[26,26]})}).addTo(markers).on('click',()=>fiche(d));
+      const li=document.createElement('li');
+      for(const t of[d.naam,Math.round(d.m)+' m']){const x=document.createElement('span');x.textContent=t;li.append(x)}li.onclick=()=>fiche(d);$('lijst').append(li);
+    });
+    const tekst=dicht.length?'Tik op een nummer of een naam in de lijst.':bezig?'Bronnen raadplegen…':'Geen erfgoed gevonden in de buurt.';
+    zeg(tekst+(bezig&&dicht.length?' Er wordt nog geladen…':'')+(mis.length?' Niet bereikbaar: '+mis.join('; ')+'.':''));
+  };
+  const bron=(sleutel,label,belofte)=>Promise.resolve(belofte).then(v=>{uit[sleutel]=v},e=>{mis.push(label+': '+e.message)})
+    .then(()=>{bezig--;if(nr===beurt)teken(sleutel)});
+  await Promise.all([
+    bron('oe','Inventaris',haalOE(hier.lat,hier.lng)),
+    bron('wd','Wikidata',haal(hier.lat,hier.lng)),
+    bron('sg','Stad Gent',haalGent(hier.lat,hier.lng)),
+    bron('osm','OpenStreetMap',open?haalOSM(hier):null)
+  ]);
+  if(nr!==beurt||keuze!==gekozen||!open)return;
+  if(dicht[0]&&dicht[0].m<25)fiche(dicht[0]);else if(uit.osm)fiche(uit.osm);
+}
+const STIJLEN=['art deco','art nouveau','neoclassicisme','neoclassici','neogoti','neorenaissance','neobarok','neotraditione','eclecti','modernis','cottage','rococo','barok','renaissance','classicis','goti','romaans','traditione'];
+const NAMEN={neoclassici:'neoclassicisme',neogoti:'neogotiek',neotraditione:'neotraditioneel',eclecti:'eclecticisme',modernis:'modernisme',classicis:'classicisme',goti:'gotiek',traditione:'traditioneel'};
+const schoon=t=>new DOMParser().parseFromString(t.replace(/<\/(p|li|h\d|div)>|<br\s*\/?>/gi,'$& '),'text/html').body.textContent.replace(/\s+/g,' ').trim();
+function teksten(v,uit=[],diep=0){
+  if(typeof v==='string'){if(!/^https?:/.test(v))uit.push(schoon(v))}
+  else if(v&&typeof v==='object'&&diep<6)Object.values(v).forEach(x=>teksten(x,uit,diep+1));
+  return uit;
+}
+// haalt de belangrijkste kenmerken uit de tekst van de fiche
+function kenmerken(j){
+  const alle=teksten(j),tekst=alle.join(' . '),laag=tekst.toLowerCase();
+  const jaar=/(?:gebouwd|opgetrokken|gedateerd|daterend|dateert|bouwjaar)[^.]{0,40}?\b(1[0-9]{3}|20[0-2][0-9])\b/i.exec(tekst)?.[1]
+    ||/\buit (1[0-9]{3}|20[0-2][0-9])\b/.exec(tekst)?.[1]||/\b\d{2}de eeuw\b/i.exec(tekst)?.[0]||'';
+  const stijl=[...new Set(STIJLEN.filter(w=>new RegExp('(^|[^a-z])'+w).test(laag)).map(w=>NAMEN[w]||w))].slice(0,2).join(', ');
+  const architect=/(?:naar (?:een )?ontwerp van|ontworpen door)\s+(?:(?:de )?(?:Gentse )?(?:stads)?architect\s+)?((?:[A-Z]\.\s?|[A-Z][\p{L}'-]+\s?|(?:van|de|der|den|en)\s(?=[A-Z]))+)/u.exec(tekst)?.[1]?.trim()||'';
+  const lang=alle.filter(t=>t.length>60).sort((a,b)=>b.length-a.length)[0]||'';
+  let verhaal='';for(const z of lang.split(/(?<=[a-z0-9)]{2}[.!?])\s+(?=[A-Z])/)){if(verhaal&&(verhaal+z).length>320)break;verhaal+=(verhaal?' ':'')+z}
+  return{rijen:[['bouwjaar',jaar],['stijl',stijl],['architect',architect]].filter(x=>x[1]),verhaal:verhaal.slice(0,400)};
+}
+function schets(rij){
+  const n=parseInt(rij.verdiepingen),h=rij['hoogte (m)'];
+  const el=document.createElement('div');if(!n&&!h)return el;
+  el.style.cssText='display:flex;align-items:flex-end;gap:14px;border-bottom:1px solid;margin:14px 0';
+  const huis=document.createElement('div');huis.style.cssText='width:70px;border:1px solid;border-bottom:0';
+  for(let i=0;i<Math.min(n||3,10);i++){const v=document.createElement('div');v.style.cssText='height:26px;border-top:'+(i?'1px dashed':'0');huis.append(v)}
+  const t=document.createElement('div');t.style.whiteSpace='pre';t.textContent=[h&&h+' m hoog',n&&n+' verdiepingen'].filter(Boolean).join('\n');
+  el.append(huis,t);return el;
+}
+let gekozen=0;
+async function fiche(d){
+  const nr=++gekozen,f=$('fiche');
+  $('overzicht').hidden=true;$('detail').hidden=false;window.scrollTo(0,0);
+  const teken=(extra,verhaal)=>{
+    const rij={};for(const[k,v]of[...(extra||[]),...d.rijen])if(k!=='type')rij[k]=v;
+    const h=document.createElement('h2'),dl=document.createElement('dl'),p=document.createElement('p');
+    h.textContent=d.naam;
+    for(const k of['adres','bouwjaar','stijl','architect','grondoppervlak','soort']){if(!rij[k])continue;const dt=document.createElement('dt'),dd=document.createElement('dd');dt.textContent=k;dd.textContent=rij[k];dl.append(dt,dd)}
+    p.textContent=verhaal;
+    const kop=document.createElement('header');kop.style.marginTop='14px';
+    for(const t of[d.id?'Nr. '+d.id:'Gebouw','Gent']){const x=document.createElement('span');x.textContent=t;kop.append(x)}
+    f.replaceChildren(kop,h,schets(rij),dl,p);
+    if(d.bron){const a=document.createElement('a');a.href=d.bron;a.textContent='Lees meer bij de bron';a.target='_blank';a.rel='noopener';f.append(a)}
+  };
+  teken([],d.uri||d.bron?'Kenmerken laden…':'');
+  const uri=d.uri||d.bron;if(!uri)return;
+  const[fi,osm]=await Promise.allSettled([json(uri,{headers:{Accept:'application/json'}}),haalOSM(L.latLng(d.ll))]);
+  if(nr!==gekozen)return;
+  const k=fi.value?kenmerken(fi.value):{rijen:[],verhaal:'Het verhaal kon niet geladen worden. Kijk bij de bron.'};
+  teken([...(osm.value?.rijen||[]).filter(x=>['grondoppervlak','verdiepingen','hoogte (m)'].includes(x[0])),...k.rijen],k.verhaal);
+}
+$('terug').onclick=()=>{gekozen++;$('detail').hidden=true;$('overzicht').hidden=false;map.invalidateSize()};
+map.on('click',e=>toon(e.latlng,true));
+$('volg').onclick=()=>{
+  if(!navigator.geolocation)return zeg('Locatie niet beschikbaar.');
+  zeg('Locatie zoeken…');
+  navigator.geolocation.getCurrentPosition(p=>{
+    ik=[p.coords.latitude,p.coords.longitude];
+    $('nauw').textContent='±'+Math.round(p.coords.accuracy)+' m';
+    map.setView(ik,18);toon(ik,false);
+  },()=>zeg('Geen toegang tot je locatie. Sta dit toe, of tik op de kaart.'),{enableHighAccuracy:true,timeout:15000});
+};
+laadBeeld();
+$('volg').click();
+</script>
+</body>
+</html>
